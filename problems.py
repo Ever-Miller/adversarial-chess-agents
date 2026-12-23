@@ -898,7 +898,10 @@ class Board:
       self.hash_key = 0
 
       # entries in the form (key, depth, flag, score)
-      self.TT = [(0,0,0,0)] * 0x400000 # 4mb
+      # one table per player, so two agents with different evaluations
+      # never read each other's scores
+      self.tables = [[(0,0,0,0)] * 0x400000 for _ in range(2)]
+      self.TT = self.tables[white]
 
       # repetitons
       self.repetition_table = [0] * 1000
@@ -920,6 +923,10 @@ class Board:
             return 1
       return 0
           
+
+   # switch to the transposition table of the given player
+   def use_table(self, color: int) -> None:
+      self.TT = self.tables[color]
 
    # use hash table https://web.archive.org/web/20071031100051/http://www.brucemo.com/compchess/programming/hashing.htm
    def read_trans_table(self, alpha: int, beta: int, depth: int, ply: int) -> int:
@@ -1598,7 +1605,8 @@ class Board:
       else:
          # move is a capture
          if (move >> 20) & 1:
-               self.make_move(move, all_moves)
+               # pass on whether the capture was legal, quiescence search relies on it
+               return self.make_move(move, all_moves)
          else:
                return 0
          
@@ -1800,7 +1808,8 @@ class Board:
       else:
          # move is a capture
          if (move >> 20) & 1:
-               self.make_move(move, all_moves)
+               # pass on whether the capture was legal, quiescence search relies on it
+               return self.make_move(move, all_moves)
          else:
                return 0
          

@@ -4,6 +4,7 @@ from problems import Board
 from algorithms import *
 from dataclasses import dataclass, field
 import random
+import os
 import time
 
 start_position = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq"
@@ -75,7 +76,7 @@ STATES = []
 # get a random puzzle position from database
 def get_random_puzzle() -> tuple[str]:
     n = random.randint(1, 5000)
-    with open(r"puzzles\puzzle_subset.csv") as f:
+    with open("puzzle_subset.csv") as f:
         for _ in range(n):
             line = f.readline()
 
@@ -88,7 +89,7 @@ def get_random_puzzle() -> tuple[str]:
 # get a random opening positon from database
 def get_random_position() -> str:
     n = random.randint(1, 5000)
-    with open(r"openings\eco_fens.txt") as f:
+    with open(os.path.join("openings", "eco_fens.txt")) as f:
         for _ in range(n):
             line = f.readline()
 

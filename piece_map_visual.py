@@ -14,19 +14,17 @@ p_maps = {
 }
 
 
-# 0: White mobility, 1: Black mobility
-# 2–7: White piece counts, 8–13: Black piece counts
-# 14–77:  White pawn squares
-# 78–141: White knight squares
-# 142-205: White Bishop squares
-# 206-269: White Rook squares
-# 270–333: White queen squares
-# 334–397: White king squares
-# 398–400: White pawn structure
-# 401–403: Black pawn structure
-# 404: White king shield, 405: Black king shield
-# 406: king Manhattan distance − 1
-# 407: total piece count
+# 0: mobility difference
+# 2–7: piece count difference
+# 14–77:  pawn squares
+# 78–141: knight squares
+# 142-205: bishop squares
+# 206-269: rook squares
+# 270–333: queen squares
+# 334–397: king squares
+# 398–400: pawn structure difference
+# 404: king shield difference
+# every feature is white minus black, see build_feat_vec in algorithms.py
 def show_piece_map(piece: int, stage: int) -> None:
     while True:
         key = cv.waitKey(200)

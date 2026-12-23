@@ -1,7 +1,13 @@
 from problems import Board
 from algorithms import *
 from itertools import combinations
+from multiprocessing import Pool
 import random
+import os
+import sys
+import matplotlib
+if "--save" in sys.argv:
+  matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 white = 0
@@ -18,105 +24,80 @@ AGENTS = [
 ]
 
 # npy file setup
-# [combo_index (15)][early game (0) or mid game (1)][game number]
+# [combo_index (15)][opening position (0) or random position (1)][game number]
+# Each entry is the winning agent's id (0-5), DRAW, or UNPLAYED.
+# (Older versions used 2 for a draw, which clashed with MiniMaxAgentV7's id,
+# and skipped 0 as unplayed, which hid MiniMaxAgentV1's wins.)
+DRAW = -1
+UNPLAYED = -2
+MAX_GAMES = 100
 
-with open(r"openings\eco_fens.txt", "r") as f:
+with open(os.path.join("openings", "eco_fens.txt"), "r") as f:
   lines = [l.strip() for l in f if l.strip()]
 
+# play one game and return the winner's id or DRAW
+# job = (combo index, phase, game number, seed)
+def play_game(job: tuple) -> tuple:
+  i, phase, n, seed = job
+  pair = list(combinations(AGENTS, 2))[i]
+
+  # swap colors every game, each random opening is played once with each color
+  white_side, black_side = pair if n % 2 == 0 else pair[::-1]
+  opening = random.Random(seed * 100000 + i * 1000 + n // 2).choice(lines)
+  random.seed(seed * 100000 + i * 1000 + n)
+  np.random.seed(seed * 100000 + i * 1000 + n)
+
+  board = Board() if phase == 0 else Board(fen=opening)
+  weights = PositionWeightVectors.load_all(model="V2").weights
+  players = [white_side[0](white), black_side[0](black)]
+  flags = [white_side[1], black_side[1]]
+
+  # play out the game
+  while True:
+    agent, flag = players[board.side], flags[board.side]
+    if flag == "mm":
+      agent.search_position(3, board)
+    elif flag == "mc":
+      agent.search_position(board)
+    else:
+      agent.search_position(3, board, weights)
+
+    if agent.best_move == None:
+      agent.best_move = 0
+
+    if not board.make_move(agent.best_move, all_moves):
+      break
+
+  if board.winner == 2:
+    result = DRAW
+  else:
+    result = white_side[2] if board.winner == white else black_side[2]
+  return i, phase, n, result
+
 # code to run the tournaments
-def run_tournaments() -> None:
-  all_vecs = PositionWeightVectors.load_all(model="V2")
+# n_start: games from the starting position, n_random: games from random openings.
+# pairs without MCTS are deterministic, so they only have two different games
+# from the starting position, one with each color
+def run_tournaments(n_start=10, n_random=40, seed=1, combos=None, path="tourney.npy") -> None:
+  pairs = list(combinations(AGENTS, 2))
+  games = np.full((len(pairs), 2, MAX_GAMES), UNPLAYED, dtype=np.int16)
 
-  # get all combos of specified agents
-  combos = list(combinations(AGENTS, 2))
-
-  # initialize matrix
-  games = np.load("tourney.npy")
-
-  # go through each combo
-  for i, ((w_agent_cls, w_flag, w_id),
-            (b_agent_cls, b_flag, b_id)) in enumerate(combos):
-    
-    if i < 12:
+  jobs = []
+  for i, (a, b) in enumerate(pairs):
+    if combos is not None and i not in combos:
       continue
+    has_mcts = "mc" in (a[1], b[1])
+    jobs += [(i, 0, n, seed) for n in range(n_start if has_mcts else min(2, n_start))]
+    jobs += [(i, 1, n, seed) for n in range(n_random)]
 
-    # games from opening position
-    for n in range(100):
-      # swap colors every game 
-      if n % 2 == 0:
-        white_agent, wflag, wid = (w_agent_cls(white), w_flag, w_id)
-        black_agent, bflag, bid = (b_agent_cls(black), b_flag, b_id)
-      else:
-        white_agent, wflag, wid = (b_agent_cls(white), b_flag, b_id)
-        black_agent, bflag, bid = (w_agent_cls(black), w_flag, w_id)
-
-      board = Board()
-
-      print(f"game {n}: opening  {white_agent.__class__.__name__}, {black_agent.__class__.__name__}")
-
-      # play out the game
-      while True:
-        agent, flag = (white_agent, wflag) if board.side == white else (black_agent, bflag)
-        if flag == "mm":
-          agent.search_position(3, board)
-        elif flag == "mc":
-          agent.search_position(board)
-        else:
-          agent.search_position(3, board, all_vecs.weights)
-
-        if agent.best_move == None:
-          agent.best_move = 0
-
-        if not board.make_move(agent.best_move, all_moves):
-          break
-      
-      winner = board.winner
-      is_tie = winner == 2
-
-      winner_id = wid if winner == white else bid
-
-      games[i][0][n] = 2 if is_tie else winner_id
-
-    np.save("tourney.npy", games)
-
-    # games from random position
-    for n in range(100):
-      # swap colors every game 
-      if n % 2 == 0:
-        white_agent, wflag, wid = (w_agent_cls(white), w_flag, w_id)
-        black_agent, bflag, bid = (b_agent_cls(black), b_flag, b_id)
-      else:
-        white_agent, wflag, wid = (b_agent_cls(white), b_flag, b_id)
-        black_agent, bflag, bid = (w_agent_cls(black), w_flag, w_id)
-      fen = random.choice(lines)
-      board = Board(fen=fen)
-
-      print(f"game {n}: random  {white_agent.__class__.__name__}, {black_agent.__class__.__name__}")
-
-      # play out the game
-      while True:
-        agent, flag = (white_agent, wflag) if board.side == white else (black_agent, bflag)
-        if flag == "mm":
-          agent.search_position(3, board)
-        elif flag == "mc":
-          agent.search_position(board)
-        else:
-          agent.search_position(3, board, all_vecs.weights)
-
-        if agent.best_move == None:
-          agent.best_move = 0
-
-        if not board.make_move(agent.best_move, all_moves):
-          break
-
-      winner = board.winner
-      is_tie = winner == 2
-
-      winner_id = wid if winner == white else bid
-
-      games[i][1][n] = 2 if is_tie else winner_id
-
-    np.save("tourney.npy", games)
+  # one game per process
+  with Pool() as pool:
+    for done, (i, phase, n, result) in enumerate(pool.imap_unordered(play_game, jobs), 1):
+      games[i][phase][n] = result
+      a, b = pairs[i]
+      winner = "draw" if result == DRAW else next(x[0].__name__ for x in (a, b) if x[2] == result)
+      print(f"{done}/{len(jobs)}  {a[0].__name__} vs {b[0].__name__}: {winner}", flush=True)
+      np.save(path, games)
 
   
 def show_tourney_results() -> None:
@@ -133,13 +114,13 @@ def show_tourney_results() -> None:
   for combo_idx, (i,j) in enumerate(combinations(agent_ids, 2)):
       for phase in (0,1):
           res = games[combo_idx, phase]
-          res = res[res != 0]  # drop unplayed
+          res = res[res != UNPLAYED]  # drop unplayed
           if len(res)==0:
               continue
           total   = len(res)
           wins_i  = np.count_nonzero(res == i)
           wins_j  = np.count_nonzero(res == j)
-          draws   = np.count_nonzero(res == 2)
+          draws   = np.count_nonzero(res == DRAW)
           E[phase, i, j] = min(1, (wins_i + 0.5*draws) / total)
           E[phase, j, i] = min(1, (wins_j + 0.5*draws) / total)
 
@@ -162,10 +143,16 @@ def show_tourney_results() -> None:
   cbar = fig.colorbar(im, ax=axes.ravel().tolist(), fraction=0.02, pad=0.02)
   cbar.set_label("Expected score for row‑agent")
 
-  plt.show()
+  if "--save" in sys.argv:
+    plt.savefig("tourney_results.png", dpi=150)
+  else:
+    plt.show()
 
 
 if __name__ == "__main__":
+  if "--save" in sys.argv:
+    show_tourney_results()
+    sys.exit()
   query = int(input("Run Tournament (0) or see results (1) ").strip())
   if query == 0:
     run_tournaments()

@@ -2,6 +2,7 @@ from problems import Board, CORD_TO_SQUARE, get_bishop_attacks, get_queen_attack
 king_attacks, knight_attacks, get_rook_attacks, print_bitboard, get_move_capture, get_move_target, get_move_piece
 import numpy as np
 import random
+import os
 import sys
 import time
 np.set_printoptions(threshold=sys.maxsize)
@@ -1716,6 +1717,8 @@ class MiniMaxAgentV6(Agent):
 
     def clear_vars(self, board: Board) -> None:
         self.ply = self.nodes = self.best_move = self.follow_pv = self.score_pv = 0
+        # use this player's own transposition table
+        board.use_table(self.color)
         board.killer_moves = [[0] * MAX_PLY for _ in range(2)]
         board.history_moves = [[0] * 64 for _ in range(12)]
         board.pv_len = [0] * MAX_PLY
@@ -2032,6 +2035,8 @@ class MiniMaxAgentV7(Agent):
 
     def clear_vars(self, board):
         self.ply = self.nodes = self.best_move = self.follow_pv = self.score_pv = 0
+        # use this player's own transposition table
+        board.use_table(self.color)
         board.killer_moves = [[0] * MAX_PLY for _ in range(2)]
         board.history_moves = [[0] * 64 for _ in range(12)]
         board.pv_len = [0] * MAX_PLY
@@ -2569,9 +2574,9 @@ class MonteCarloAgentV2(Agent):
 
 
 class PositionWeightVectors:
-  def __init__(self, n_positions=19, n_feats=768):
+  def __init__(self, n_positions=3, n_feats=408):
     self.weights = np.random.randn(n_positions, n_feats) * 0.01
-    self.alphas = np.ones(n_positions, dtype=float)
+    # how many positions have updated each weight vector
     self.visits = np.zeros(n_positions, dtype=int)
   
   def get(self, pos_type: int) -> np.ndarray:
@@ -2585,38 +2590,21 @@ class PositionWeightVectors:
     w = np.load(path)
     return w 
   
-  def save_all(self, w_path='RLweightsV1.npy',
-                      a_path='RLalphasV1.npy',
-                      v_path='RLvisitsV1.npy',
-                      model=None) -> None:
-    if model == "V2":
-        w_path = 'RLweightsV2.npy'
-        a_path = 'RLalphasV2.npy'
-        v_path = 'RLvisitsV2.npy'
-    
-    np.save(w_path, self.weights)
-    np.save(a_path, self.alphas)
-    np.save(v_path, self.visits)
+  def save_all(self, model="V2") -> None:
+    np.save(f'RLweights{model}.npy', self.weights)
+    np.save(f'RLvisits{model}.npy', self.visits)
 
   @classmethod
-  def load_all(cls, w_path='RLweightsV1.npy',
-                    a_path='RLalphasV1.npy',
-                    v_path='RLvisitsV1.npy',
-                    model=None):
-    if model == "V2":
-        w_path = 'RLweightsV2.npy'
-        a_path = 'RLalphasV2.npy'
-        v_path = 'RLvisitsV2.npy'
-
+  def load_all(cls, model="V2"):
     obj = cls()
-    obj.weights = np.load(w_path)
-    obj.alphas  = np.load(a_path)
-    obj.visits  = np.load(v_path)
+    obj.weights = np.load(f'RLweights{model}.npy')
+    obj.visits  = np.load(f'RLvisits{model}.npy')
     return obj
 
 
 
-# RL Agent that uses more modular state representation
+# RL Agent with a linear evaluation learned by self-play with TD-Leaf(lambda).
+# Same search as MiniMaxAgentV6, only the evaluation function differs
 class RLAgentV2(Agent):
     def __init__(self,  color: int): 
         super().__init__(color)
@@ -2626,18 +2614,11 @@ class RLAgentV2(Agent):
         self.follow_pv = 0
 
         self.best_val = 0
-        self.states = []  # list of states
 
-        self.epsilon = 0.00
-        self.eps_start = self.epsilon
-        self.eps_end = 0.00
-        self.eps_decay_rate = 0.0002
-
-    # exponential epsilon decay
-    def update_epsilon(self, episode: int) -> None:
-        self.epsilon = self.eps_end + \
-            (self.eps_start - self.eps_end) * \
-            np.exp(-self.eps_decay_rate * episode)
+        # only used while training
+        self.training = False
+        self.epsilon = 0.0  # chance of playing a random move
+        self.states = []  # list of (leaf features, position type, value) for each move
 
     # position type for early, mid, and late game
     def get_position_type(self, board: Board) -> int:
@@ -2661,140 +2642,88 @@ class RLAgentV2(Agent):
         return 0
     
     def build_feat_vec(self, board: Board) -> np.ndarray:
-        # 0: White mobility, 1: Black mobility
-        # 2–7: White piece counts, 8–13: Black piece counts
-        # 14–77:  White pawn squares
-        # 78–141: White knight squares
-        # 142-205: White Bishop squares
-        # 206-269: White Rook squares
-        # 270–333: White queen squares
-        # 334–397: White king squares
-        # 398–400: White pawn structure
-        # 401–403: Black pawn structure
-        # 404: White king shield, 405: Black king shield
-        # 406: king Manhattan distance − 1
-        # 407: total piece count
+        # Every feature is white minus black, so swapping the colors flips the
+        # sign of the evaluation and both sides share the same weights.
+        # 0: mobility difference * 0.1 (scaled to be a similar size to the others)
+        # 2–7: piece count difference (P, N, B, R, Q, K)
+        # 14–77:  pawn squares, black pieces are mirrored and count as -1
+        # 78–141: knight squares
+        # 142-205: bishop squares
+        # 206-269: rook squares
+        # 270–333: queen squares
+        # 334–397: king squares
+        # 398–400: pawn structure difference (isolated, doubled, passed)
+        # 404: king shield difference
+        # unused: 1, 8–13, 401–403, 405–407
         vec = np.zeros(408)
-        w_occ = board.occupancies[white]
-        b_occ = board.occupancies[black]
         occ_both = board.occupancies[both]
-        white_pieces = (P, N, B, R, Q, K)
-        black_pieces = (p, n, b, r, q, k)
 
-        w_king_pos = 0
-        b_king_pos = 0
+        for side in (white, black):
+            sign = 1 if side == white else -1
+            own_occ = board.occupancies[side]
+            # index of this side's first piece
+            first = P if side == white else p
+            own_pawns = board.bitboards[first]
+            enemy_pawns = board.bitboards[p if side == white else P]
+            passed_masks = passed_pawns_w if side == white else passed_pawns_b
+            mobility = 0
 
-        # white side
-        for i, piece in enumerate(white_pieces):
-            bb = board.bitboards[piece]
-            while bb:
-                lsb = bb & -bb
-                idx = LS1B_IDX[lsb]
+            for i in range(6):
+                bb = board.bitboards[first + i]
+                while bb:
+                    lsb = bb & -bb
+                    idx = LS1B_IDX[lsb]
+                    # square from this side's point of view
+                    square = idx if side == white else mirror_score[idx]
 
-                # Piece val
-                vec[2 + i] += 1
+                    # Piece val
+                    vec[2 + i] += sign
 
-                # Pos val
-                vec[14 + (64 * i) + idx] += 1
+                    # Pos val
+                    vec[14 + (64 * i) + square] += sign
 
-                # total pieces
-                vec[407] += 1
+                    # Pawns
+                    if i == 0:
+                        # isolated
+                        if (own_pawns & isolated_pawns[idx]) == 0:
+                            vec[398] += sign
+                        # other pawns on the same file
+                        vec[399] += sign * (bin(own_pawns & file_masks[idx]).count('1') - 1)
+                        # passed
+                        if (enemy_pawns & passed_masks[idx]) == 0:
+                            vec[400] += sign
 
-                # Pawns
-                if i == 0:
+                    # Knights
+                    elif i == 1:
+                        # squares to move to no allies
+                        mobility += bin(knight_attacks[idx] & ~own_occ).count('1')
 
-                    vec[398] = 1 if (board.bitboards[piece] & isolated_pawns[idx]) == 0 else 0
-                    vec[399] = 1 * bin(board.bitboards[piece] & file_masks[idx]).count('1')
-                    vec[400] = 1 if (board.bitboards[p] & passed_pawns_w[idx]) == 0 else 0
+                    # bishop
+                    elif i == 2:
+                        # attacking squares
+                        mobility += bin(get_bishop_attacks(idx, occ_both)).count('1')
 
-                # Knights
-                elif i == 1:
-                    # squares to move to no allies
-                    vec[0] += bin(knight_attacks[idx] & ~w_occ).count('1')
+                    # rook
+                    elif i == 3:
+                        # attacking squares 
+                        mobility += bin(get_rook_attacks(idx, occ_both)).count('1')
+                    
+                    # Queen
+                    elif i == 4:
+                        # attacking squares 
+                        mobility += bin(get_queen_attacks(idx, occ_both)).count('1')
 
-                # bishop
-                elif i == 2:
-                    # attacking squares
-                    vec[0] += bin(get_bishop_attacks(idx, occ_both)).count('1')
+                    # king
+                    else:
+                        vec[404] += sign * bin(king_attacks[idx] & own_occ).count('1')
 
-                # rook
-                elif i == 3:
-                    # attacking squares 
-                    vec[0] += bin(get_rook_attacks(idx, occ_both)).count('1')
-                
-                # Queen
-                elif i == 4:
-                    # attacking squares 
-                    vec[0] += bin(get_queen_attacks(idx, occ_both)).count('1')
+                    bb ^= lsb
 
-                # king
-                else:
-                    w_king_pos = idx
-                    vec[404] = 1 * bin(king_attacks[idx] & w_occ).count('1')
+            vec[0] += sign * mobility * 0.1
 
-                bb ^= lsb
-
-            
-        # black side
-        for i, piece in enumerate(black_pieces):
-            bb = board.bitboards[piece]
-            while bb:
-                lsb = bb & -bb
-                idx = LS1B_IDX[lsb]
-
-                # Piece val
-                vec[8 + i] += 1
-
-                # Pos val
-                vec[mirror_score[idx] + 14 + (64 * i)] -= 1
-
-                # total pieces
-                vec[407] += 1
-
-                # Pawns
-                if i == 0:
-
-                    vec[401] = 1 if (board.bitboards[piece] & isolated_pawns[idx]) == 0 else 0
-                    vec[402] = 1 * bin(board.bitboards[piece] & file_masks[idx]).count('1')
-                    vec[403] = 1 if (board.bitboards[P] & passed_pawns_b[idx]) == 0 else 0
-
-                # Knights
-                elif i == 1:
-                    # squares to move to no allies
-                    vec[1] += bin(knight_attacks[idx] & ~b_occ).count('1')
-
-                # bishop
-                elif i == 2:
-                    # attacking squares
-                    vec[1] += bin(get_bishop_attacks(idx, occ_both)).count('1')
-
-                # rook
-                elif i == 3:
-                    # attacking squares 
-                    vec[1] += bin(get_rook_attacks(idx, occ_both)).count('1')
-                
-                # Queen
-                elif i == 4:
-                    # attacking squares 
-                    vec[1] += bin(get_queen_attacks(idx, occ_both)).count('1')
-
-                # king
-                else:
-                    b_king_pos = idx
-                    vec[405] = 1 * bin(king_attacks[idx] & b_occ).count('1')
-
-                bb ^= lsb
-            
-        # rank and file of kings
-        wr, wf = divmod(w_king_pos, 8)
-        br, bf = divmod(b_king_pos, 8)
-
-        # manhattan distance of kings
-        vec[406] = (abs(wr - br) + abs(wf - bf)) - 1
-        
-        # normalize
-        mag = np.linalg.norm(vec)
-        return vec / mag
+        # not normalized: dividing by the length would make an active queen
+        # worth less, since mobility makes the vector longer
+        return vec
         
 
     def evaluate(self, board: Board, weights: np.ndarray) -> tuple[int, np.ndarray, int]:
@@ -2852,6 +2781,8 @@ class RLAgentV2(Agent):
 
     def clear_vars(self, board: Board) -> None:
         self.ply = self.nodes = self.best_move = self.follow_pv = self.score_pv = 0
+        # use this player's own transposition table
+        board.use_table(self.color)
         board.killer_moves = [[0] * MAX_PLY for _ in range(2)]
         board.history_moves = [[0] * 64 for _ in range(12)]
         board.pv_len = [0] * MAX_PLY
@@ -2862,8 +2793,8 @@ class RLAgentV2(Agent):
         # reset all vars
         self.clear_vars(board)
         
-        if np.random.rand() < self.epsilon:
-            return self.pick_random_move(board, weights)
+        if self.training and np.random.rand() < self.epsilon:
+            return self.pick_random_move(board)
 
         # iterative deepening 
         for d in range(1, depth + 1):
@@ -2874,70 +2805,73 @@ class RLAgentV2(Agent):
             self.best_val = self.negamax_with_move_ordering(-100000, 100000, d, board, weights)
             self.best_move = board.pv_table[0][0]
 
-        val, best_vec, best_pt = self.evaluate(board, weights)
-        if self.best_move == 0:
-          score_to_store = val
-        else:
-          score_to_store = (val if abs(self.best_val) >= 90000
-                          else self.best_val)
-          
-        self.states.append((best_vec, best_pt, score_to_store))
+        if self.training:
+            self.store_leaf(board, weights)
 
         return self.best_val
-    
-    # epsilon greedy move selection
-    def pick_random_move(self, board: Board, weights: np.ndarray) -> int:
-        # game rule based tie
-        if board.fifty >= 100:
-            self.best_move = 0
-            return 0
-        
+
+    # store what TD-Leaf needs: the value of the search from white's point of view
+    # and the features of the position that value came from (the end of the PV)
+    def store_leaf(self, board: Board, weights: np.ndarray) -> None:
+        sign = 1 if board.side == white else -1
+
+        # forced mate, the value is known and has no gradient
+        if abs(self.best_val) >= 90000:
+            self.states.append((None, None, sign * np.sign(self.best_val)))
+            return
+
+        # walk down the PV to the leaf
+        st = board.copy_board()
+        for mv in board.pv_table[0][:board.pv_len[0]]:
+            board.make_move(mv, all_moves)
+
+        if self.is_game_over(board):
+            vec = pos_type = None
+        else:
+            _, vec, pos_type = self.evaluate(board, weights)
+        board.restore_board(st)
+
+        # tanh keeps values between -1 (black wins) and 1 (white wins)
+        self.states.append((vec, pos_type, np.tanh(sign * self.best_val)))
+
+    def legal_moves(self, board: Board) -> list[int]:
         board.generate_moves()
-        moves = board.ML.moves[:board.ML.count]
-        val, vec, pt = self.evaluate(board, weights)
-        # pick random move until you pick a legal one
-        while moves:
+        legal = []
+        for mv in board.ML.moves[:board.ML.count]:
             st = board.copy_board()
-            move = random.choice(moves)
-            board.repetition_index += 1
-            board.repetition_table[board.repetition_index] = board.hash_key
+            if board.make_move(mv, all_moves):
+                legal.append(mv)
+                board.restore_board(st)
+        return legal
 
-            if not board.make_move(move, all_moves):
-                moves.remove(move)
-                self.ply -= 1
-                board.repetition_index -= 1
-                continue
-
-            board.restore_board(st)
-            self.best_move = move
-            self.ply -= 1
-            board.repetition_index -= 1
-            break
-        
-        # if no legal moves in position
-        if len(moves) == 0:
-            self.best_move = 0
-        
-        self.states.append((vec, pt, val))
-        return val
+    def is_game_over(self, board: Board) -> bool:
+        return board.fifty >= 100 or not self.legal_moves(board)
+    
+    # random moves make the self-play games more varied, nothing is learned from them
+    def pick_random_move(self, board: Board) -> int:
+        # game rule based tie
+        moves = [] if board.fifty >= 100 else self.legal_moves(board)
+        self.best_move = random.choice(moves) if moves else 0
+        return 0
       
     # https://web.archive.org/web/20071031100051/http://www.brucemo.com/compchess/programming/hashing.htm
     def negamax_with_move_ordering(self, alpha: int, beta: int, depth: int, board: Board, weights: np.ndarray) -> int:
         # hash flag = hash flag alpha
         hashf = hfa
 
+        # init PV len
+        board.pv_len[self.ply] = self.ply 
+
         if (self.ply and board.is_repetition()) or board.fifty >= 100:
             return 0
 
-        # read hash table
-        val = board.read_trans_table(alpha, beta, depth, self.ply)
-        # if we have seen the move before
-        if self.ply and val != 500000:
-            _, vec, pt = self.evaluate(board, weights)
-            return val
-
-        # init PV len
-        board.pv_len[self.ply] = self.ply 
+        # read hash table, skipped in training because a hit cuts the PV short
+        # and TD-Leaf needs the whole line
+        if self.ply and not self.training:
+            val = board.read_trans_table(alpha, beta, depth, self.ply)
+            # if we have seen the move before
+            if val != 500000:
+                return val
 
         # base case
         if depth == 0:
@@ -2945,7 +2879,7 @@ class RLAgentV2(Agent):
             return self.quiescence_with_move_ordering(alpha, beta, board, weights)
         
         # too deep of a search
-        if self.ply >= MAX_PLY:
+        if self.ply >= MAX_PLY - 1:
             val, _, _ = self.evaluate(board, weights)
             return val
         
@@ -3003,16 +2937,7 @@ class RLAgentV2(Agent):
                     board.history_moves[(mv & 0xf000) >> 12][(mv & 0xfc0) >> 6] += depth
 
                 alpha = score
-
-                # write PV move
-                board.pv_table[self.ply][self.ply] = mv
-
-                for next_ply in range(self.ply + 1, board.pv_len[self.ply + 1]):
-                    # copy move from deeper ply
-                    board.pv_table[self.ply][next_ply] = board.pv_table[self.ply + 1][next_ply]
-
-                # adjust pv length
-                board.pv_len[self.ply] = board.pv_len[self.ply + 1]
+                self.write_pv(mv, board)
 
                 # fail hard, store killer mvoes
                 if score >= beta:
@@ -3028,8 +2953,8 @@ class RLAgentV2(Agent):
         # no legal moves
         if legal_moves == 0:
             if king_in_check:
-                # checkmate score
-                return -np.inf + self.ply
+                # checkmate score, quicker mates score higher
+                return -mate_value + self.ply
             else:
                 # stalemate score
                 return 0
@@ -3038,9 +2963,22 @@ class RLAgentV2(Agent):
 
         return alpha
     
+    # put a move at the front of the PV found one ply deeper
+    def write_pv(self, mv: int, board: Board) -> None:
+        board.pv_table[self.ply][self.ply] = mv
+
+        for next_ply in range(self.ply + 1, board.pv_len[self.ply + 1]):
+            # copy move from deeper ply
+            board.pv_table[self.ply][next_ply] = board.pv_table[self.ply + 1][next_ply]
+
+        # adjust pv length
+        board.pv_len[self.ply] = board.pv_len[self.ply + 1]
 
     def quiescence_with_move_ordering(self, alpha: int, beta: int, board: Board, weights: np.ndarray) -> int:
         self.nodes += 1
+
+        # the PV continues through the captures, down to the quiet leaf
+        board.pv_len[self.ply] = self.ply
 
         score, _, _ = self.evaluate(board, weights)
 
@@ -3049,6 +2987,9 @@ class RLAgentV2(Agent):
         
         if score > alpha:
             alpha = score
+
+        if self.ply >= MAX_PLY - 1:
+            return alpha
 
         board.generate_moves()
 
@@ -3083,132 +3024,99 @@ class RLAgentV2(Agent):
 
             if score > alpha:
                 alpha = score
+                self.write_pv(mv, board)
         
         return alpha
     
 
-    # TD(lambda) algorithm based off https://www.researchgate.net/publication/228573088_Using_reinforcement_learning_in_chess_engines
-    def td_lamba_update(self, r: int, lam: float, all_vecs: PositionWeightVectors) -> list[np.float64]:
+    # TD-Leaf(lambda) for one finished game, based off
+    # https://www.researchgate.net/publication/228573088_Using_reinforcement_learning_in_chess_engines
+    # r is the result from white's point of view: 1, 0 or -1.
+    # Returns the summed update for each weight vector and the summed squared length of the features
+    def td_leaf_gradient(self, r: int, lam: float, n_positions=3, n_feats=408) -> tuple[np.ndarray, float, np.ndarray]:
+        grad = np.zeros((n_positions, n_feats))
+        visits = np.zeros(n_positions, dtype=int)
+        sq_len = 0.0
 
-        # load relative parameters
-        ws, alphas, visits = all_vecs.weights, all_vecs.alphas, all_vecs.visits
-        alpha_min = 0.01
+        # go backwards so that err is the sum of lam^(j-t) * delta_j for all j >= t
+        err = 0.0
+        next_val = r
+        for vec, pos_type, val in reversed(self.states):
+            err = (next_val - val) + lam * err
+            next_val = val
 
-        # if there is no states for any reason just return
-        if not self.states:
-            return 0
+            # known results have no gradient
+            if vec is None:
+                continue
 
-        # get the relative values from our list of states
-        vecs, types, vals = zip(*self.states)
-        N = len(vals)
-        # append rerward to the end of values
-        vals = list(vals) + [r]
-
-        # compute deltas. Only take negative deltas here such that we dont
-        # learn from our opponents mistakes. clip so that the values dont run away
-
-        sign = 1 if self.color == white else -1
-        deltas = [np.clip(sign *(vals[t+1] - vals[t]), -5.0, 5.0)
-                for t in range(N)]
-        
-        # loop over all states in previous game
-        for t in range(N):
-            # get position type for that state
-            pos_type = types[t]
-            # get the vecotr for that state
-            w_t = vecs[t]
-
-            # compute the delta_t value using lamba discounting
-            del_t = sum((lam**(j-t)) * deltas[j] for j in range(t, N))
-
-            # get the relevent alpha value for that state
-            a = alphas[pos_type]
-
-            # incriment the weight vector with all of these values
-            # not that w_t is the same as the gradient of the value function at time t
-            ws[pos_type] += a * del_t * w_t
-
-            # incriment visits and the alpha for that position
+            # the derivative of tanh(w . x) is (1 - tanh^2) * x
+            grad[pos_type] += err * (1 - val ** 2) * vec
+            sq_len += vec.dot(vec)
             visits[pos_type] += 1
-            alphas[pos_type] = max(alpha_min, 1.0 / np.sqrt(1 + 0.00005 * visits[pos_type]))
-        
-        # failsafe to make sure no values hget too larcge or small
-        ws = np.nan_to_num(ws, nan=0.0, posinf=1e6, neginf=-1e6)
 
-        # multiply the all weights by 0.7 to make sure they dont get too large
-        #ws *= 0.995
-
-        # save values
-        all_vecs.weights, all_vecs.alphas, all_vecs.visits = ws, alphas, visits
-
-        return deltas
+        return grad, sq_len, visits
     
 def reset_vals() -> None:
   s = PositionWeightVectors(n_feats=408, n_positions=3)
   s.save_all(model="V2")
 
 
-# training loop for RL agents
-def trainRL(lam=0.7, num_games=100000) -> None:
+# Training loop for the RL agent. Starts from the saved weights, so call reset_vals()
+# first to train from scratch, or pass a small lr to carry on from trained weights.
+# This is slow in pure Python: the saved weights were trained with a C port
+# of this loop, which is not part of this repo
+def trainRL(lam=0.7, num_games=20000, lr=1.0, epsilon=0.05, max_plies=400) -> None:
     # open file with starting positions obtained from chess.com
-    f = open(r"openings\eco_fens.txt", "r")
-    lines = [l.strip() for l in f if l.strip()]
-    # sample lines from the file for the amount of games we have
-    sampled = random.choices(lines, k=num_games + 1)
+    with open(os.path.join("openings", "eco_fens.txt"), "r") as f:
+        lines = [l.strip() for l in f if l.strip()]
 
     # load the vectors
     all_vecs = PositionWeightVectors.load_all(model="V2")
+    weights = all_vecs.weights
+
+    # average of the weights over the second half of training, less noisy than the last ones
+    avg = np.zeros_like(weights)
+    n_avg = 0
 
     returns = []
-    for game, fen in enumerate(sampled):
-        # new board
-        board = Board(fen)
+    for game in range(num_games):
+        # new board from a random opening
+        board = Board(random.choice(lines))
 
         # setup agents
-        white_agent = RLAgentV2(white)
-        black_agent = RLAgentV2(black)
-
-        # update agent epsilons
-        white_agent.update_epsilon(game)
-        black_agent.update_epsilon(game)
+        agents = [RLAgentV2(white), RLAgentV2(black)]
+        for agent in agents:
+            agent.training = True
+            agent.epsilon = epsilon
 
         # play the game
-        while True:
-            agent = white_agent if board.side == white else black_agent
-            if agent.color == black:
-                agent.search_position(2, board, all_vecs.weights)
-            else:
-                agent.search_position(2, board, all_vecs.weights)
+        for _ in range(max_plies):
+            agent = agents[board.side]
+            agent.search_position(2, board, weights)
             if not board.make_move(agent.best_move, all_moves):
                 break
 
-        # assign rewards to agents
-        wr = br = 0
-        if board.winner == white:
-            wr, br = 1, -1
-        elif board.winner == black:
-            wr, br = -1, 1
-        
-        # update weight vectors
-        deltaw = white_agent.td_lamba_update(wr, lam, all_vecs)
-        deltab = black_agent.td_lamba_update(br, lam, all_vecs)
+        # reward from white's point of view
+        r = 1 if board.winner == white else -1 if board.winner == black else 0
+        returns.append(r)
 
-        # clear state array of agents
-        white_agent.states.clear()
-        black_agent.states.clear()
+        # update weight vectors. Positions within a game are nearly identical, so their
+        # updates add up. Dividing by the total squared length stops the step from overshooting
+        gw, lw, vw = agents[white].td_leaf_gradient(r, lam)
+        gb, lb, vb = agents[black].td_leaf_gradient(r, lam)
+        step = lr / (1 + game / 3000)
+        weights += step * (gw + gb) / (lw + lb + 1e-6)
+        all_vecs.visits += vw + vb
 
-        print(game)
-        returns.append(wr)
+        if game >= num_games // 2:
+            avg += weights
+            n_avg += 1
 
-        # every 10 games print metrics and save values
-        if game % 10 == 0:
-            print(f"‖w‖₂={np.linalg.norm(all_vecs.weights):.1f}")
-            print(f"epsilon: {white_agent.epsilon}")
-            print(returns)
-            print(deltaw)
-            print(deltab)
-            print(np.mean(deltaw))
-            print(all_vecs.alphas)
+        # every 100 games print metrics and save values
+        if (game + 1) % 100 == 0 or game + 1 == num_games:
+            decided = np.mean(np.abs(returns[-100:]))
+            print(f"game {game + 1}  step {step:.3f}  decided games {decided:.0%}  ‖w‖₂={np.linalg.norm(weights):.2f}")
+            all_vecs.weights = avg / n_avg if n_avg else weights
             all_vecs.save_all(model="V2")
 
 
